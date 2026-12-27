@@ -2,18 +2,17 @@ package dev.payflow.payment.processor;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
 
 import java.util.List;
-import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
 
-import dev.payflow.payment.domain.Money;
 import dev.payflow.payment.domain.PaymentMethod;
 
 class ProcessorTest {
 
-    private final BankConnector bank = new MockBankConnector();
+    private final BankConnector bank = mock(BankConnector.class);
     private final ProcessorRegistry registry = new ProcessorRegistry(
             List.of(new CardProcessor(bank), new UpiProcessor(bank), new WalletProcessor(bank)));
 
@@ -49,31 +48,4 @@ class ProcessorTest {
         assertThat(wallet.mask("wal_8f3k2m")).isEqualTo("wal_****3k2m");
     }
 
-    @Test
-    void mockBankAnswersTheSameReferenceOnceAndRemembersIt() {
-        MockBankConnector mock = new MockBankConnector();
-        UUID ref = UUID.randomUUID();
-        Money amount = Money.of(1_000, "INR");
-
-        BankResponse first = mock.authorize(ref, PaymentMethod.CARD, "tok_visa_4242", amount);
-        BankResponse resent = mock.authorize(ref, PaymentMethod.CARD, "tok_visa_4242", amount);
-        assertThat(resent).isEqualTo(first);
-        assertThat(mock.lookup(ref)).contains(first);
-    }
-
-    @Test
-    void mockBankTimeoutsEitherApproveSilentlyOrNeverArrive() {
-        MockBankConnector mock = new MockBankConnector();
-        Money amount = Money.of(1_000, "INR");
-        UUID approved = UUID.randomUUID();
-        UUID lost = UUID.randomUUID();
-
-        assertThatThrownBy(() -> mock.authorize(approved, PaymentMethod.CARD, "tok_timeout_card", amount))
-                .isInstanceOf(BankTimeoutException.class);
-        assertThatThrownBy(() -> mock.authorize(lost, PaymentMethod.CARD, "tok_lost_card", amount))
-                .isInstanceOf(BankTimeoutException.class);
-
-        assertThat(mock.lookup(approved)).get().extracting(BankResponse::approved).isEqualTo(true);
-        assertThat(mock.lookup(lost)).isEmpty();
-    }
 }

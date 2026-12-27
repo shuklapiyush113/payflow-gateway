@@ -1,6 +1,7 @@
 package dev.payflow.payment;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -39,6 +40,7 @@ import dev.payflow.payment.merchant.MerchantService.NewMerchant;
 import dev.payflow.payment.outbox.OutboxEvent;
 import dev.payflow.payment.outbox.OutboxRepository;
 import dev.payflow.payment.processor.MockBankConnector;
+import dev.payflow.payment.processor.BankTimeoutException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -102,6 +104,38 @@ class ReconciliationIntegrationTest {
         reconciler.reconcileBatch();
         assertThat(ledgerEntries.findByPaymentId(id)).hasSize(3);
         assertThat(eventTypes(id)).hasSize(3);
+    }
+
+    @Test
+    void mockBankAnswerIsSharedAcrossInstancesAndResends() {
+        UUID reference = UUID.randomUUID();
+        Money amount = Money.of(1_000, "INR");
+        MockBankConnector otherReplica = new MockBankConnector(jdbc);
+
+        assertThatThrownBy(() -> bank.authorize(reference, PaymentMethod.CARD, "tok_timeout_card", amount))
+                .isInstanceOf(BankTimeoutException.class);
+        var recorded = otherReplica.lookup(reference).orElseThrow();
+        assertThat(recorded.approved()).isTrue();
+        assertThat(otherReplica.authorize(reference, PaymentMethod.CARD, "tok_visa_4242", amount))
+                .isEqualTo(recorded);
+
+        UUID lost = UUID.randomUUID();
+        assertThatThrownBy(() -> bank.authorize(lost, PaymentMethod.CARD, "tok_lost_card", amount))
+                .isInstanceOf(BankTimeoutException.class);
+        assertThat(otherReplica.lookup(lost)).isEmpty();
+    }
+
+    @Test
+    void mockBankDeclineIsSharedAcrossInstances() {
+        UUID reference = UUID.randomUUID();
+        Money amount = Money.of(1_000, "INR");
+        var declined = bank.authorize(reference, PaymentMethod.CARD, "tok_decline_card", amount);
+        var otherReplica = new MockBankConnector(jdbc);
+
+        assertThat(declined.approved()).isFalse();
+        assertThat(otherReplica.lookup(reference)).contains(declined);
+        assertThat(otherReplica.authorize(reference, PaymentMethod.CARD, "tok_visa_4242", amount))
+                .isEqualTo(declined);
     }
 
     @Test
