@@ -6,6 +6,7 @@ import java.util.UUID;
 import java.util.function.Consumer;
 
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -15,6 +16,7 @@ import dev.payflow.payment.domain.Payment;
 import dev.payflow.payment.domain.PaymentMethod;
 import dev.payflow.payment.domain.PaymentNotFoundException;
 import dev.payflow.payment.domain.PaymentRepository;
+import dev.payflow.payment.idempotency.IdempotencyKeyReusedException;
 import dev.payflow.payment.ledger.LedgerService;
 import dev.payflow.payment.outbox.OutboxWriter;
 import dev.payflow.payment.outbox.PaymentEvent;
@@ -42,11 +44,12 @@ public class PaymentService {
     private final LedgerService ledger;
     private final OutboxWriter outbox;
     private final TransactionTemplate tx;
+    private final JdbcClient jdbc;
     private final Clock clock;
 
     public PaymentService(PaymentRepository payments, ProcessorRegistry processors, BankConnector bankConnector,
                           RiskScorer riskScorer, LedgerService ledger, OutboxWriter outbox,
-                          PlatformTransactionManager txManager, Clock clock) {
+                          PlatformTransactionManager txManager, Clock clock, JdbcClient jdbc) {
         this.payments = payments;
         this.processors = processors;
         this.bankConnector = bankConnector;
@@ -54,6 +57,7 @@ public class PaymentService {
         this.ledger = ledger;
         this.outbox = outbox;
         this.tx = new TransactionTemplate(txManager);
+        this.jdbc = jdbc;
         this.clock = clock;
     }
 
@@ -147,13 +151,39 @@ public class PaymentService {
         });
     }
 
-    public Payment refund(String merchantId, UUID paymentId, long amountMinor) {
-        return update(merchantId, paymentId, payment -> {
+    public Payment refund(String merchantId, UUID paymentId, String idempotencyKey, long amountMinor) {
+        return tx.execute(status -> {
+            Payment payment = get(merchantId, paymentId);
+            var existing = jdbc.sql("""
+                            select payment_id, amount_minor from refunds
+                            where merchant_id = ? and idempotency_key = ?
+                            """)
+                    .params(merchantId, idempotencyKey)
+                    .query(ExistingRefund.class)
+                    .optional();
+            if (existing.isPresent()) {
+                if (!existing.get().paymentId().equals(paymentId) || existing.get().amountMinor() != amountMinor) {
+                    throw new IdempotencyKeyReusedException(idempotencyKey);
+                }
+                return payment;
+            }
             Money refund = Money.of(amountMinor, payment.getAmount().currency());
             payment.refund(refund, clock.instant());
+            jdbc.sql("""
+                            insert into refunds (id, payment_id, merchant_id, idempotency_key,
+                                                 amount_minor, currency, created_at)
+                            values (?, ?, ?, ?, ?, ?, ?)
+                            """)
+                    .params(UUID.randomUUID(), paymentId, merchantId, idempotencyKey,
+                            amountMinor, refund.currency(), java.sql.Timestamp.from(clock.instant()))
+                    .update();
             ledger.recordRefund(payment, refund);
             outbox.append(PaymentEvent.of("payment.refunded", payment, clock.instant()));
+            return payments.saveAndFlush(payment);
         });
+    }
+
+    private record ExistingRefund(UUID paymentId, long amountMinor) {
     }
 
     public Payment get(String merchantId, UUID paymentId) {

@@ -25,6 +25,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 
@@ -50,6 +51,8 @@ class PaymentApiIntegrationTest {
     JsonMapper json;
     @Autowired
     PaymentRepository payments;
+    @Autowired
+    JdbcClient jdbc;
     @Autowired
     LedgerEntryRepository ledgerEntries;
     @Autowired
@@ -153,6 +156,31 @@ class PaymentApiIntegrationTest {
     }
 
     @Test
+    void refundRetryAfterLostResponseDoesNotRefundTwice() throws Exception {
+        UUID id = id(body(createPayment(newKey(), 10_000, "tok_visa_4242", true)));
+        String key = newKey();
+        refund(id, 3_000, key).andExpect(status().isOk())
+                .andExpect(jsonPath("$.refundedMinor").value(3_000));
+
+        // Simulate a crash after the refund committed but before its response was stored.
+        jdbc.sql("""
+                        update idempotency_keys
+                        set status = 'IN_PROGRESS', response_body = null, completed_at = null,
+                            created_at = now() - interval '5 minutes'
+                        where merchant_id = ? and idem_key = ?
+                        """)
+                .params(merchant, key)
+                .update();
+
+        refund(id, 3_000, key).andExpect(status().isOk())
+                .andExpect(jsonPath("$.refundedMinor").value(3_000));
+        assertThat(jdbc.sql("select count(*) from refunds where payment_id = ?").param(id)
+                .query(Long.class).single()).isEqualTo(1L);
+        assertThat(ledgerEntries.findByPaymentId(id)).hasSize(5);
+        assertThat(outbox.findByAggregateIdOrderByCreatedAt(id.toString())).hasSize(3);
+    }
+
+    @Test
     void bankDeclineAndRiskBlockAreRecordedWithoutLedgerEntries() throws Exception {
         JsonNode declined = body(createPayment(newKey(), 1_000, "tok_decline_card", true)
                 .andExpect(jsonPath("$.status").value("DECLINED"))
@@ -220,9 +248,13 @@ class PaymentApiIntegrationTest {
     }
 
     private ResultActions refund(UUID id, long amount) throws Exception {
+        return refund(id, amount, newKey());
+    }
+
+    private ResultActions refund(UUID id, long amount, String key) throws Exception {
         return mvc.perform(post("/v1/payments/{id}/refunds", id)
                 .header("Authorization", auth)
-                .header("Idempotency-Key", newKey())
+                .header("Idempotency-Key", key)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"amountMinor\":" + amount + "}"));
     }

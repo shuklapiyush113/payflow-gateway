@@ -13,16 +13,18 @@ LLM dispute assistant. Built to run on free infrastructure (k3s on an Oracle Alw
 | Merchant authentication | API keys (`Authorization: Bearer sk_…`) via a Spring Security filter; only SHA-256 hashes stored; several keys per merchant for rotation; revocation; admin API for onboarding kept off the public ingress |
 | Rate limiting | Per-merchant token bucket in Redis (atomic Lua script, Redis server clock); `429` with `Retry-After` and `X-RateLimit-*` headers; fails open if Redis is down |
 | Safe retries | `Idempotency-Key` header; atomic claim with `INSERT … ON CONFLICT DO NOTHING`; replays return the stored response; the key is also unique on the payment, so a crash cannot lead to a second charge |
-| Lost bank answers | A bank timeout leaves the payment `PENDING` (`202`); a reconciliation job asks the bank and settles it, safe across replicas (`SKIP LOCKED` plus a lease) |
+| Lost bank answers | A bank timeout leaves the payment `PENDING` (`202`); a reconciliation job asks the bank and settles it, safe across replicas (`SKIP LOCKED` plus a lease); the demo bank shares outcomes through Postgres |
 | No lost or double-counted money | Double-entry ledger; every journal balances; entries are append-only |
+| Refund retries | Each refund and its idempotency key commit with the payment, ledger journal and outbox event; a lost HTTP response cannot refund twice |
 | Concurrent captures | Optimistic locking (`@Version`); exactly one wins, the rest get `409` |
 | Reliable events | Transactional outbox, relayed to Kafka (Redpanda) with `FOR UPDATE SKIP LOCKED`, keyed by payment id for ordering |
 | Fraud check hook | `RiskScorer` port (amount-based placeholder until step 3) |
 | Errors | RFC 9457 problem details |
 | Operations | Actuator health probes, Prometheus metrics, graceful shutdown, virtual threads |
 
-47 tests: domain unit tests plus integration tests against real Postgres (Testcontainers),
-including concurrency tests for idempotency, capture and parallel reconcilers, security tests, and a test that 20 parallel requests cannot overspend a 5-token bucket.
+48 passing tests: domain unit tests plus integration tests against real Postgres (Testcontainers),
+including concurrency tests for idempotency, capture and parallel reconcilers, security tests,
+and a test that 20 parallel requests cannot overspend a 5-token bucket.
 
 ## Architecture
 

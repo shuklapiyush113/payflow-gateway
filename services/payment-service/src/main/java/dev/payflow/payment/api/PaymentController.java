@@ -85,7 +85,7 @@ public class PaymentController {
                                                   @PathVariable UUID id,
                                                   @Valid @RequestBody RefundRequest request) {
         var result = idempotency.execute(merchant.merchantId(), key, "refund:" + id, request, PaymentResponse.class,
-                () -> PaymentResponse.from(payments.refund(merchant.merchantId(), id, request.amountMinor())));
+                () -> PaymentResponse.from(payments.refund(merchant.merchantId(), id, key, request.amountMinor())));
         return respond(HttpStatus.OK, result);
     }
 

@@ -1,10 +1,9 @@
 package dev.payflow.payment.processor;
 
-import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 
 import dev.payflow.payment.domain.Money;
@@ -20,12 +19,17 @@ import dev.payflow.payment.domain.PaymentMethod;
  *   <li>source containing {@code lost} → the request never reaches the bank ({@link BankTimeoutException})</li>
  *   <li>anything else → approved</li>
  * </ul>
- * Outcomes are kept in memory, so {@link #lookup} only knows about authorizations since startup.
+ * Outcomes are stored in Postgres so every replica sees the same answer after a timeout or restart.
+ * This is a durable simulator for the demo, not an acquiring-bank integration.
  */
 @Component
 public class MockBankConnector implements BankConnector {
 
-    private final Map<UUID, BankResponse> outcomes = new ConcurrentHashMap<>();
+    private final JdbcClient jdbc;
+
+    public MockBankConnector(JdbcClient jdbc) {
+        this.jdbc = jdbc;
+    }
 
     @Override
     public BankResponse authorize(UUID reference, PaymentMethod method, String source, Money amount) {
@@ -35,10 +39,17 @@ public class MockBankConnector implements BankConnector {
         if (source.contains("lost")) {
             throw new BankTimeoutException("mock bank did not answer");
         }
-        // Same reference, same answer: a resent request never authorizes twice.
-        BankResponse response = outcomes.computeIfAbsent(reference, ref -> source.contains("decline")
-                ? BankResponse.declined("insufficient_funds")
-                : BankResponse.approved("bank_" + UUID.randomUUID()));
+        // The unique reference makes resends idempotent across replicas and restarts.
+        boolean declined = source.contains("decline");
+        jdbc.sql("""
+                        insert into mock_bank_authorizations (reference, approved, bank_reference, decline_reason)
+                        values (?, ?, ?, ?)
+                        on conflict (reference) do nothing
+                        """)
+                .params(reference, !declined, declined ? null : "bank_" + UUID.randomUUID(),
+                        declined ? "insufficient_funds" : null)
+                .update();
+        BankResponse response = lookup(reference).orElseThrow();
         if (source.contains("timeout")) {
             throw new BankTimeoutException("mock bank approved but the answer was lost");
         }
@@ -47,6 +58,13 @@ public class MockBankConnector implements BankConnector {
 
     @Override
     public Optional<BankResponse> lookup(UUID reference) {
-        return Optional.ofNullable(outcomes.get(reference));
+        return jdbc.sql("""
+                        select approved, bank_reference, decline_reason
+                        from mock_bank_authorizations where reference = ?
+                        """)
+                .param(reference)
+                .query((rs, rowNum) -> new BankResponse(rs.getBoolean("approved"),
+                        rs.getString("bank_reference"), rs.getString("decline_reason")))
+                .optional();
     }
 }

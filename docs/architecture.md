@@ -54,10 +54,12 @@ merchant. The re-run finds the existing payment and returns it; if two instances
 constraint rejects the second insert. Storing the whole response in the payment transaction would
 also work, but it would tie the idempotency module to every use case.
 
-Remaining gap: refunds are not records of their own yet, so the same crash during a refund lets a
-retry refund again (still capped at the captured amount). Captures and voids are safe, because a
-repeat fails the state machine with `409`. Refunds get their own table, and the key with it, when
-settlement needs them.
+Refunds have their own durable record keyed by merchant and idempotency key. The refund record,
+payment state, ledger journal, and outbox event commit in one transaction. If the process dies after
+that commit but before caching the HTTP response, a retry finds the refund and does not move money
+again. The retry returns the current payment state, which may include later refunds; it does not
+recreate the exact original response. Captures and voids remain safe because a repeat fails the
+state machine with `409`.
 
 ## Transaction boundaries and the bank call
 
@@ -102,8 +104,9 @@ such payments older than `stale-after` (2 min), and asks the bank by reference:
   "no record" for a request still in flight and fail a payment the bank then approves. If that
   happens anyway, the authorization is never captured and lapses at the bank, so the customer is not
   charged. Production would also void it explicitly.
-- **Not covered:** the mock bank keeps outcomes in memory, so after a restart it has "no record" of
-  older requests. A real bank's lookup API does not have this limit.
+- **Demo bank:** the mock bank stores outcomes by payment reference in Postgres, so either replica
+  can reconcile a timeout after a restart. The insert is idempotent. This adds a database write to
+  the simulated bank call; a real adapter would query the acquiring bank instead.
 - Interview angle: this is the same reasoning as payment-provider "requery" APIs (UPI transaction
   status checks, card network inquiries): never turn an unknown into a failure without asking.
 
